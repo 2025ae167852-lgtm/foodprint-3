@@ -1,157 +1,93 @@
-console.log('QRCODE ROUTE FILE LOADED');
-var express = require('express');
-const { check, validationResult, sanitizeParam } = require('express-validator');
+// routes/qrcode.js
+'use strict';
+
+const express = require('express');
+const router = express.Router();
+
+// validation
+const { check, validationResult, param } = require('express-validator');
+
+// libs
 const { Op, Sequelize } = require('sequelize');
-var router = express.Router();
-var initModels = require('../models/init-models');
-var sequelise = require('../config/db/db_sequelise');
-const CUSTOM_ENUMS = require('../utils/enums');
 const { v4: uuidv4 } = require('uuid');
-var ROLES = require('../utils/roles');
-var QRCode = require('qrcode');
-var moment = require('moment'); //datetime
-var models = initModels(sequelise);
-var crypto = require('crypto');
-const hash = crypto.createHash('sha256');
-const env = process.env.NODE_ENV || 'development';
-let fs = require('fs');
+const QRCode = require('qrcode');
+const moment = require('moment');
+const crypto = require('crypto');
 
-//Digital Ocean File Upload
-const {
-  uploadConnection,
-  getUploadParams,
-  resolveFilenames,
-} = require('../config/digitalocean/file-upload');
+// models & config
+const initModels = require('../models/init-models');
+const sequelise = require('../config/db/db_sequelise');
+const models = initModels(sequelise);
+const ROLES = require('../utils/roles');
+const CUSTOM_ENUMS = require('../utils/enums');
 
-const multerS3 = require('multer-s3');
+// cloudinary multer storage (new)
+const upload = require('../config/multer-cloudinary'); // <-- uses CloudinaryStorage
 
-//Name of your DO bucket here
-const BucketName = process.env.DO_BUCKET_NAME;
+// ---------------- ROUTES ----------------
 
-//upload header added to route
-const multer = require('multer');
-const path = require('path');
-
-// Make sure 'uploads/' folder exists
-const storage = multer.diskStorage({
-  destination: function (req, file, cb) {
-    cb(null, 'uploads/'); // Local uploads go here
-  },
-  filename: function (req, file, cb) {
-    const ext = path.extname(file.originalname);
-    const baseName = req.body.qrcode_company_name || 'file';
-    const fileName =
-      baseName.replace(/\s+/g, '_').toLowerCase() + '-' + moment().format('YYYYMMDDHHmmss') + ext;
-    cb(null, fileName);
-  },
-});
-
-const upload = multer({ storage: storage });
-
-//market checkin XmlHTTP request
+// Market checkin (XHR)
 router.post(
   '/marketcheckin',
-  [check('checkin_email', 'Your email is not valid').not().isEmpty().isEmail().normalizeEmail()],
-  function (req, res) {
-    const errors = validationResult(req);
-    if (!errors.isEmpty()) {
-      res.json({ errors: errors.array(), success: false });
-    } else {
-      var checkin_market_id = req.body.checkin_market_id;
-      var checkin_email = req.body.checkin_email;
-      var checkin_datetime = new Date();
-      var checkin_firstname = '';
-      var checkin_surname = '';
+  [check('checkin_email', 'Your email is not valid').notEmpty().isEmail().normalizeEmail()],
+  async (req, res) => {
+    try {
+      const errors = validationResult(req);
+      if (!errors.isEmpty()) return res.json({ errors: errors.array(), success: false });
 
-      let data = {
+      const checkin_market_id = req.body.checkin_market_id;
+      const checkin_email = req.body.checkin_email;
+      const checkin_datetime = new Date();
+
+      const data = {
         market_id: checkin_market_id,
-        firstname: checkin_firstname,
-        surname: checkin_surname,
+        firstname: '',
+        surname: '',
         email: checkin_email,
         logdatetime: checkin_datetime,
       };
-      try {
-        models.MarketSubscription.create(data)
-          .then(_ => {
-            console.log('add market_subscription DB success');
-            res.json({ success: true, email: checkin_email });
-          })
-          .catch(err => {
-            //req.flash('error', err);
-            console.error('error', err);
-            res.status.json({ err: err });
-          });
-      } catch (e) {
-        //this will eventually be handled by your error handling middleware
-        next(e);
-        res.json({ success: false, errors: e });
-      }
+
+      await models.MarketSubscription.create(data);
+      console.log('add market_subscription DB success');
+      return res.json({ success: true, email: checkin_email });
+    } catch (err) {
+      console.error('marketcheckin error', err);
+      return res.status(500).json({ success: false, error: err.message || err });
     }
   }
 );
 
-//return template with market checkin form e.g. http://localhost:3000/app/checkin/ozcf
+// Checkin GET (template)
 router.get(
   '/checkin/:market_id',
-  [sanitizeParam('market_id').escape().trim()],
-  function (req, res) {
-    var boolCheckinForm = process.env.SHOW_CHECKIN_FORM || false;
-    var marketID = req.params.market_id; //shortcode e.g. ozcf
-    var logid = uuidv4();
-    var qrid = ''; //TODO this is not yet being tracked in config
-    var qrurl = req.protocol + '://' + req.get('host') + req.originalUrl;
-    var request_host = req.get('host');
-    var request_origin = req.headers.referer;
-    //req.headers.referer - The Referer request header contains the address of the previous web page
-    //from which a link to the currently requested page was followed.
-    //The Referer header allows servers to identify where people are visiting them from and may use that data for analytics, logging, or optimized caching, for example.
+  [param('market_id').escape().trim()],
+  (req, res) => {
+    const boolCheckinForm = process.env.SHOW_CHECKIN_FORM || false;
+    const marketID = req.params.market_id;
+    const logid = uuidv4();
+    const qrid = '';
+    const qrurl = req.protocol + '://' + req.get('host') + req.originalUrl;
+    const request_host = req.get('host');
+    const request_origin = req.headers.referer;
+    const request_useragent = req.headers['user-agent'];
+    const logdatetime = new Date();
 
-    //alternative would have been to use origin request header
-    //The Origin request header indicates where a fetch originates from.
+    const data = {
+      logid,
+      qrid,
+      qrurl,
+      marketID,
+      request_host,
+      request_origin,
+      request_useragent,
+      logdatetime,
+    };
 
-    var request_useragent = req.headers['user-agent'];
-    var logdatetime = new Date();
+    models.FoodprintQrcount.create(data).catch(err => {
+      console.error('Market checkin tracking error occured', err);
+    });
 
-    //TODO - cross check marketID against existing marketID's from foodprint_market
-
-    try {
-      let data = {
-        logid: logid,
-        qrid: qrid,
-        qrurl: qrurl,
-        marketID: marketID,
-        request_host: request_host,
-        request_origin: request_origin,
-        request_useragent: request_useragent,
-        logdatetime: logdatetime,
-      };
-
-      models.FoodprintQrcount.create(data)
-        .then(() => {
-          console.log('Market checkin tracking successful');
-          //res.json({ success: true, email: checkin_email });
-        })
-        .catch(err => {
-          //req.flash('error', err);
-          //console.error('error', err)
-          console.error('Market checkin tracking error occured');
-          // res.status.json({ err: err });
-        });
-    } catch (e) {
-      //TODO log the error
-      //this will eventually be handled by your error handling middleware
-      //next(e)
-      //res.json({success: false, errors: e});
-      //console.error('error', err)
-      console.error('Market checkin tracking error occured');
-      res.render('checkin.ejs', {
-        data: marketID,
-        showCheckinForm: boolCheckinForm,
-        user: req.user,
-        page_name: 'checkin',
-      });
-    }
-    res.render('checkin.ejs', {
+    return res.render('checkin.ejs', {
       data: marketID,
       showCheckinForm: boolCheckinForm,
       user: req.user,
@@ -160,21 +96,17 @@ router.get(
   }
 );
 
-//return template with scan results for produce 0.e. http://localhost:3000/app/scan/WMNP_Fennel
-//TODO Return Farmers email address as part of provenance_data
-//TODO Update to include marketid '/app/scan/:marketid/:id' 0.e. http://localhost:3000/app/scan/ozcf/WMNP_Fennel
-router.get('/scan/:id', [sanitizeParam('id').escape().trim()], function (req, res) {
-  var supplierProduceID = req.params.id; //OZCF_Apples or WMNP_Fennel
-
+// Scan route (render provenance)
+router.get('/scan/:id', [param('id').escape().trim()], async (req, res) => {
+  const supplierProduceID = req.params.id;
   let weeklyViewQuery;
   let testProvenance;
-  let baseAttributes = [
+  const baseAttributes = [
     'harvest_supplierShortcode',
     'harvest_supplierName',
     'harvest_farmerName',
     'year_established',
     'harvest_description_json',
-    // 'harvest_photoHash',
     'harvest_image_url',
     'harvest_supplierAddress',
     'harvest_produceName',
@@ -191,187 +123,15 @@ router.get('/scan/:id', [sanitizeParam('id').escape().trim()], function (req, re
   ];
 
   if (supplierProduceID.split('_')[0] === CUSTOM_ENUMS.TEST) {
-    // e.g. https://www.foodprintapp.com/app/scan/TEST_beetroot
-
     testProvenance = true;
-    //return single latest entry for supplierproduce
-    /*var traceSqlFinal = traceSqlBase + 'ORDER BY logdatetime DESC LIMIT 1;'*/
-
     weeklyViewQuery = {
       attributes: baseAttributes,
-      where: {
-        supplierproduce: supplierProduceID,
-      },
+      where: { supplierproduce: supplierProduceID },
       order: [['logdatetime', 'DESC']],
       limit: 1,
     };
   } else {
-    //return latest weekly entry using ozcf protocol
     testProvenance = false;
-
-    weeklyViewQuery = {
-      attributes: baseAttributes,
-      where: {
-        [Op.and]: [
-          { supplierproduce: supplierProduceID },
-          {
-            logdatetime: {
-              [Op.lt]: Sequelize.literal(
-                '(date(curdate() - interval weekday(curdate()) day + interval 1 week))'
-              ),
-            },
-          },
-          {
-            logdatetime: {
-              [Op.gt]: Sequelize.literal('(date(curdate() - interval weekday(curdate()) day))'),
-            },
-          },
-        ],
-      },
-    };
-  }
-  // console.debug('Final provenance SQL query ' + traceSqlFinal);
-  console.debug('Final provenance SQL query params ' + supplierProduceID);
-
-  let provenance_data = '';
-  models.FoodprintWeeklyview.findAll(weeklyViewQuery)
-    .then(rows => {
-      if (typeof rows !== 'undefined' && rows.length) {
-        // TODO - Use sharp library to attempt to resize base64 and if error, set flag that image invalid
-        //  https://stackoverflow.com/questions/51010423/how-to-resize-base64-image-in-javascript
-        // convert your binary data to base64 format & then pass it to ejs
-        /*if (rows[0].harvest_photoHash === null) {
-          rows[0].harvest_photoHash = '';
-        } else {
-          rows[0].harvest_photoHash =
-            'data:image/png;base64,' +
-            Buffer.from(rows[0].harvest_photoHash, 'binary').toString('base64');
-        }*/
-      }
-      provenance_data = rows;
-      console.log('Provenance scan successful');
-    })
-    .catch(err => {
-      //req.flash('error', err);
-      provenance_data = '';
-      console.error('error', err);
-      console.error('Provenance scan error occured');
-    })
-    .finally(() => {
-      var boolTracedOnBlockchain = process.env.SHOW_TRACED_ON_BLOCKCHAIN || false;
-
-      //START Track QR Scan (this could be done as xhr when scan page is rendered)
-      var marketID = CUSTOM_ENUMS.OZCF; //shortcode e.g. ozcf
-      var logid = uuidv4();
-      var qrid = supplierProduceID; //TODO this is not yet being tracked in config
-
-      //http://localhost:3000/app/scan/WMNP_Fennel
-      //https://www.foodprintapp.com/app/scan/WMNP_Fennel
-      var qrurl = req.protocol + '://' + req.get('host') + req.originalUrl;
-
-      var request_host = req.get('host');
-      var request_origin = req.headers.referer;
-      //req.headers.referer - The Referer request header contains the address of the previous web page
-      //from which a link to the currently requested page was followed.
-      //The Referer header allows servers to identify where people are visiting them from and
-      // may use that data for analytics, logging, or optimized caching, for example.
-
-      //alternative would have been to use origin request header
-      //The Origin request header indicates where a fetch originates from.
-
-      var request_useragent = req.headers['user-agent'];
-      var logdatetime = new Date();
-      var qrtype = 'Supplier Produce';
-      var qrlogid = 'NA';
-      var user_email = 'FoodPrint';
-      var location = 'NA';
-      //TODO - cross check marketID and supplierProduceID against existing marketID's from foodprint_market and foodPrint_supplierproduceid
-      //using connection.query and not connection.execute because of
-      // TypeError: Bind parameters must not contain undefined. To pass SQL NULL specify JS null
-      let data = {
-        logid: logid,
-        qrid: qrid,
-        qrurl: qrurl,
-        marketid: marketID,
-        request_host: request_host,
-        request_origin: request_origin,
-        request_useragent: request_useragent,
-        logdatetime: logdatetime,
-        qrtype: qrtype,
-        qrlogid: qrlogid,
-        //Is it possible to get farmer email?
-        user_email: user_email,
-        location: location,
-      };
-
-      models.FoodprintQrcount.create(data)
-        .then(_ => {
-          console.log('Produce scan tracking successful');
-        })
-        .catch(err => {
-          console.error('Produce scan tracking error occurred');
-          console.error('error', err);
-        });
-
-      res.render('scanresult', {
-        data: provenance_data,
-        user: req.user,
-        showTracedOnBlockchain: boolTracedOnBlockchain,
-        testRecord: testProvenance,
-        page_name: 'scanresult',
-      });
-    });
-});
-
-//REST API Get a single produce data record (twin to router.get('/app/scan/:id'))
-//return json with scan results for produce http://localhost:3000/app/api/v1/scan/WMNP_Fennel
-//TODO Update to include marketid '/app/scan/:marketid/:id' 0.e. http://localhost:3000/app/api/v1/scan/ozcf/WMNP_Fennel
-router.get('/api/v1/scan/:id', [sanitizeParam('id').escape().trim()], function (req, res) {
-  var supplierProduceID = req.params.id; //OZCF_Apples or WMNP_Fennel
-
-  let weeklyViewQuery;
-  let testProvenance;
-  let baseAttributes = [
-    'harvest_supplierShortcode',
-    'harvest_supplierName',
-    'harvest_farmerName',
-    'year_established',
-    'harvest_description_json',
-    // 'harvest_photoHash',
-    'harvest_image_url',
-    'harvest_supplierAddress',
-    'harvest_produceName',
-    'harvest_TimeStamp',
-    'harvest_CaptureTime',
-    'harvest_Description',
-    'harvest_geolocation',
-    'supplierproduce',
-    'market_Address',
-    'market_storageTimeStamp',
-    'market_storageCaptureTime',
-    'logdatetime',
-    'lastmodifieddatetime',
-  ];
-
-  if (supplierProduceID.split('_')[0] === CUSTOM_ENUMS.TEST) {
-    // e.g. https://www.foodprintapp.com/app/scan/TEST_beetroot
-    //http://localhost:3000/app/api/v1/scan/TEST_Beetroot
-
-    testProvenance = true;
-    //return single latest entry for supplierproduce
-
-    weeklyViewQuery = {
-      attributes: baseAttributes,
-      where: {
-        supplierproduce: supplierProduceID,
-      },
-      order: [['logdatetime', 'DESC']],
-      limit: 1,
-    };
-  } else {
-    //return latest weekly entry using ozcf protocol
-    testProvenance = false;
-
     weeklyViewQuery = {
       attributes: baseAttributes,
       where: {
@@ -394,199 +154,262 @@ router.get('/api/v1/scan/:id', [sanitizeParam('id').escape().trim()], function (
     };
   }
 
-  let provenance_data = [];
-  models.FoodprintWeeklyview.findAll(weeklyViewQuery)
-    .then(rows => {
-      if (typeof rows !== 'undefined' && rows.length) {
-        // TODO - Use sharp library to attempt to resize base64 and if error, set flag that image invalid
-        //  https://stackoverflow.com/questions/51010423/how-to-resize-base64-image-in-javascript
+  try {
+    const rows = await models.FoodprintWeeklyview.findAll(weeklyViewQuery);
 
-        // convert your binary data to base64 format & then pass it to ejs
-        /*if (rows[0].harvest_photoHash === null) {
-          rows[0].harvest_photoHash = '';
-        } else {
-          rows[0].harvest_photoHash =
-            'data:image/png;base64,' +
-            Buffer.from(rows[0].harvest_photoHash, 'binary').toString('base64');
-        }*/
-        provenance_data = rows[0]; // return 1st row only
-      } else {
-        provenance_data = []; // return empty list for no data
-      }
+    // Track the QR scan
+    const marketID = CUSTOM_ENUMS.OZCF;
+    const logid = uuidv4();
+    const qrid = supplierProduceID;
+    const qrurl = req.protocol + '://' + req.get('host') + req.originalUrl;
+    const request_host = req.get('host');
+    const request_origin = req.headers.referer;
+    const request_useragent = req.headers['user-agent'];
+    const logdatetime = new Date();
 
-      console.log('Provenance scan successful');
-    })
-    .catch(err => {
-      //req.flash('error', err);
-      provenance_data = [];
-      console.error('error', err);
-      console.error('Provenance scan error occured');
-      //res.render('scanresult',{data:'', user:req.user});
-    })
-    .finally(() => {
-      var boolTracedOnBlockchain = process.env.SHOW_TRACED_ON_BLOCKCHAIN || false;
+    const data = {
+      logid,
+      qrid,
+      qrurl,
+      marketid: marketID,
+      request_host,
+      request_origin,
+      request_useragent,
+      logdatetime,
+      qrtype: 'Supplier Produce',
+      qrlogid: 'NA',
+      user_email: 'FoodPrint',
+      location: 'NA',
+    };
 
-      //START Track QR Scan (this could be done as xhr when scan page is rendered)
-      var marketID = 'ozcf'; //shortcode e.g. ozcf
-      var logid = uuidv4();
-      var qrid = ''; //TODO this is  t yet being tracked in config
-
-      //http://localhost:3000/app/scan/WMNP_Fennel
-      //https://www.foodprintapp.com/app/scan/WMNP_Fennel
-      var qrurl = req.protocol + '://' + req.get('host') + req.originalUrl;
-
-      var request_host = req.get('host');
-      var request_origin = req.headers.referer;
-      //req.headers.referer - The Referer request header contains the address of the previous web page
-      //from which a link to the currently requested page was followed.
-      //The Referer header allows servers to identify where people are visiting them from and may use that data for analytics, logging, or optimized caching, for example.
-
-      //alternative would have been to use origin request header
-      //The Origin request header indicates where a fetch originates from.
-
-      var request_useragent = req.headers['user-agent'];
-      var logdatetime = new Date();
-
-      //END Track QR Scan
-      provenance_data['user'] = req.user;
-      provenance_data['showTracedOnBlockchain'] = boolTracedOnBlockchain;
-      provenance_data['page_name'] = 'home';
-      //res.end() method to send data to client as json string via JSON.stringify() methoD
-      res.end(JSON.stringify(provenance_data, null, 4));
+    models.FoodprintQrcount.create(data).catch(err => {
+      console.error('Produce scan tracking error occurred', err);
     });
+
+    return res.render('scanresult', {
+      data: rows,
+      user: req.user,
+      showTracedOnBlockchain: process.env.SHOW_TRACED_ON_BLOCKCHAIN || false,
+      testRecord: testProvenance,
+      page_name: 'scanresult',
+    });
+  } catch (err) {
+    console.error('Scan route error', err);
+    return res.status(500).render('error', { message: 'Server error', user: req.user });
+  }
 });
 
-//Render qrcode EJS
+// API route - return JSON for a produce scan
+router.get('/api/v1/scan/:id', [param('id').escape().trim()], async (req, res) => {
+  const supplierProduceID = req.params.id;
+  let weeklyViewQuery;
+  let testProvenance;
+  const baseAttributes = [
+    'harvest_supplierShortcode',
+    'harvest_supplierName',
+    'harvest_farmerName',
+    'year_established',
+    'harvest_description_json',
+    'harvest_image_url',
+    'harvest_supplierAddress',
+    'harvest_produceName',
+    'harvest_TimeStamp',
+    'harvest_CaptureTime',
+    'harvest_Description',
+    'harvest_geolocation',
+    'supplierproduce',
+    'market_Address',
+    'market_storageTimeStamp',
+    'market_storageCaptureTime',
+    'logdatetime',
+    'lastmodifieddatetime',
+  ];
+
+  if (supplierProduceID.split('_')[0] === CUSTOM_ENUMS.TEST) {
+    testProvenance = true;
+    weeklyViewQuery = {
+      attributes: baseAttributes,
+      where: { supplierproduce: supplierProduceID },
+      order: [['logdatetime', 'DESC']],
+      limit: 1,
+    };
+  } else {
+    testProvenance = false;
+    weeklyViewQuery = {
+      attributes: baseAttributes,
+      where: {
+        [Op.and]: [
+          { supplierproduce: supplierProduceID },
+          {
+            logdatetime: {
+              [Op.lt]: Sequelize.literal(
+                '(date(curdate() - interval weekday(curdate()) day + interval 1 week))'
+              ),
+            },
+          },
+          {
+            logdatetime: {
+              [Op.gt]: Sequelize.literal('(date(curdate() - interval weekday(curdate()) day))'),
+            },
+          },
+        ],
+      },
+    };
+  }
+
+  try {
+    const rows = await models.FoodprintWeeklyview.findAll(weeklyViewQuery);
+    let provenance_data = [];
+
+    if (rows && rows.length) provenance_data = rows[0];
+
+    // Track the QR scan in FoodprintQrcount
+    const data = {
+      logid: uuidv4(),
+      qrid: '',
+      qrurl: req.protocol + '://' + req.get('host') + req.originalUrl,
+      marketid: 'ozcf',
+      request_host: req.get('host'),
+      request_origin: req.headers.referer,
+      request_useragent: req.headers['user-agent'],
+      logdatetime: new Date(),
+    };
+    models.FoodprintQrcount.create(data).catch(err => {
+      console.error('API scan tracking error', err);
+    });
+
+    provenance_data.user = req.user;
+    provenance_data.showTracedOnBlockchain = process.env.SHOW_TRACED_ON_BLOCKCHAIN || false;
+    provenance_data.page_name = 'home';
+    return res.json(provenance_data);
+  } catch (err) {
+    console.error('API scan error', err);
+    return res.status(500).json({ error: err.message || err });
+  }
+});
+
+// Render qrcode list (dashboard)
 router.get(
   '/qrcode',
   require('connect-ensure-login').ensureLoggedIn({ redirectTo: '/app/auth/login' }),
-  function (req, res, next) {
-    if (req.user.role === ROLES.Admin || req.user.role === ROLES.Superuser) {
-      models.FoodprintQRCode.findAll({
-        where: {
-          user_email: req.user.email,
-        },
-        order: [['pk', 'DESC']],
-      })
-        .then(async rows => {
-          //create array of URL data
-          const qrcodes = [];
-          for (var i = 0; i < rows.length; i++) {
-            var qrcode_image = await QRCode.toDataURL(rows[i].qrcode_url);
-            qrcodes.push(qrcode_image);
-          }
-          //console.log(qrcodes);
-          res.render('dashboard_qrcode_static', {
-            page_title: 'FoodPrint - QR Code Dashboard',
-            data: rows,
-            user: req.user,
-            qrcodes: qrcodes,
-            filter_data: '',
-            page_name: 'dashboard_qrcode_static',
-          });
-        })
-        .catch(err => {
-          console.log('All dashboard_qrcode_static err:' + err);
-          req.flash('error', err);
-          res.render('dashboard_qrcode_static', {
-            page_title: 'FoodPrint - QR Code Dashboard',
-            data: '',
-            filter_data: '',
-            user: req.user,
-            page_name: 'dashboard_qrcode_static',
-          });
+  async (req, res) => {
+    try {
+      if (![ROLES.Admin, ROLES.Superuser].includes(req.user.role)) {
+        return res.render('error', {
+          message: 'You are not authorised to view this resource.',
+          title: 'Error',
+          user: req.user,
+          page_name: 'error',
         });
-    } else {
-      res.render('error', {
-        message: 'You are not authorised to view this resource.',
-        title: 'Error',
+      }
+
+      const rows = await models.FoodprintQRCode.findAll({
+        where: { user_email: req.user.email },
+        order: [['pk', 'DESC']],
+      });
+
+      const qrcodes = [];
+      for (const r of rows) {
+        try {
+          const qrcode_image = await QRCode.toDataURL(r.qrcode_url);
+          qrcodes.push(qrcode_image);
+        } catch (e) {
+          qrcodes.push(null);
+        }
+      }
+
+      return res.render('dashboard_qrcode_static', {
+        page_title: 'FoodPrint - QR Code Dashboard',
+        data: rows,
         user: req.user,
+        qrcodes,
         filter_data: '',
-        page_name: 'error',
+        page_name: 'dashboard_qrcode_static',
+      });
+    } catch (err) {
+      console.error('dashboard qrcode error', err);
+      req.flash('error', err.message || err);
+      return res.render('dashboard_qrcode_static', {
+        page_title: 'FoodPrint - QR Code Dashboard',
+        data: '',
+        user: req.user,
+        page_name: 'dashboard_qrcode_static',
       });
     }
   }
 );
-//ROUTE TO INSERT QRCODE DATA
+
+// Save QR (Cloudinary integrated). Uses upload.array('qrcode_company_logo_uploaded_file', 1)
 router.post(
   '/qrcode/save',
   upload.array('qrcode_company_logo_uploaded_file', 1),
   [
-    check('qrcode_company_name', 'Your company name is not valid').not().isEmpty().trim().escape(),
-    check('qrcode_company_founded', 'Your your founded year is not valid')
-      .not()
-      .isEmpty()
-      .trim()
-      .escape(),
-    check('qrcode_contact_email', 'Your contact email is not valid')
-      .not()
-      .isEmpty()
-      .trim()
-      .escape(),
-    check('qrcode_website', 'Your website is not valid').not().isEmpty().trim().escape(),
-    check('qrcode_description', 'Your QR Code description is not valid')
-      .not()
-      .isEmpty()
-      .trim()
-      .escape(),
-    check('qrcode_product_name', 'Your Product Name is not valid').not().isEmpty().trim().escape(),
-    check('qrcode_product_description', 'Your Product description is not valid')
-      .not()
-      .isEmpty()
-      .trim()
-      .escape(),
+    check('qrcode_company_name', 'Your company name is not valid').notEmpty().trim().escape(),
+    check('qrcode_company_founded', 'Your founded year is not valid').notEmpty().trim().escape(),
+    check('qrcode_contact_email', 'Your contact email is not valid').notEmpty().trim().escape(),
+    check('qrcode_website', 'Your website is not valid').notEmpty().trim().escape(),
+    check('qrcode_description', 'Your QR Code description is not valid').notEmpty().trim().escape(),
+    check('qrcode_product_name', 'Your Product Name is not valid').notEmpty().trim().escape(),
+    check('qrcode_product_description', 'Your Product description is not valid').notEmpty().trim().escape(),
   ],
-  function (req, res) {
-    console.log('Successfully uploaded ' + req.files.length + ' files!');
-    const result = validationResult(req);
-    var errors = result.errors;
-    for (var key in errors) {
-      console.log('Validation error - ' + errors[key].msg);
-    }
-    if (!result.isEmpty()) {
-      req.flash('error', errors);
-      res.render('dashboard_qrcode_static', {
-        page_title: 'FoodPrint - QR Code Configuration Dashboard',
-        data: '',
-        user: req.user,
-        page_name: 'dashboard_qrcode_static',
-      }); //should add error array here
-    } else {
-      //File Names needed for saving
-      let logoFilename = req.body.qrcode_company_name + moment(new Date()).format('YYYY-MM-DD');
-      //mimetype extension setting
-      let logofileextension = '';
-      if (req.files[0].mimetype == 'image/jpeg') {
-        logofileextension = '.jpeg';
-      } else if (req.files[0].mimetype == 'image/png') {
-        logofileextension = '.png';
-      } else if (req.files[0].mimetype == 'image/jpg') {
-        logofileextension = '.jpg';
+  async (req, res) => {
+    try {
+      console.log('Files uploaded (cloudinary):', req.files ? req.files.length : 0);
+      const result = validationResult(req);
+      if (!result.isEmpty()) {
+        req.flash('error', result.array());
+        return res.render('dashboard_qrcode_static', {
+          page_title: 'FoodPrint - QR Code Configuration Dashboard',
+          data: '',
+          user: req.user,
+          page_name: 'dashboard_qrcode_static',
+        });
       }
 
-      let filenames = resolveFilenames(logoFilename, logofileextension);
-      //QRCODE
-      //check environment product was saved in for URL
-      let host = req.get('host');
-      let protocol = 'https';
-      // if running in dev then protocol can be http
-      if (process.env.NODE_ENV === CUSTOM_ENUMS.DEVELOPMENT) {
-        protocol = req.protocol;
+      // detect which DB field to use for logo/url
+      const detectImageField = () => {
+        const candidates = [
+          'qrcode_company_logo_url',
+          'qrcode_image_url',
+          'qrcode_url',
+          'image_url',
+          'fileUrl',
+          'file_url',
+          'qrcode_company_logo',
+        ];
+        try {
+          const attrs = models.FoodprintQRCode && models.FoodprintQRCode.rawAttributes
+            ? models.FoodprintQRCode.rawAttributes
+            : {};
+          for (const c of candidates) {
+            if (Object.prototype.hasOwnProperty.call(attrs, c)) return c;
+          }
+        } catch (e) {
+          // fallback
+        }
+        return 'qrcode_company_logo_url';
+      };
+
+      const imageField = detectImageField();
+
+      // Upload file (if provided) to Cloudinary - multer-storage-cloudinary provides req.files[n].path
+      let companyLogoUrl = '';
+      if (req.files && req.files[0] && req.files[0].path) {
+        companyLogoUrl = req.files[0].path; // secure Cloudinary URL
       }
-      let supplier_product = (
-        req.body.qrcode_company_name +
-        '-' +
-        req.body.qrcode_product_name +
-        '-' +
-        req.body.qrcode_contact_email
-      )
+
+      const host = req.get('host');
+      let protocol = 'https';
+      if (process.env.NODE_ENV === CUSTOM_ENUMS.DEVELOPMENT) protocol = req.protocol;
+
+      const supplier_product = (req.body.qrcode_company_name + '-' + req.body.qrcode_product_name + '-' + req.body.qrcode_contact_email)
         .split(' ')
         .join('');
-      let hashID = crypto.createHash('sha256').update(supplier_product).digest('hex');
-      let qrURL = protocol + '://' + host + '/app/qrcode/static/' + hashID;
+      const hashID = crypto.createHash('sha256').update(supplier_product).digest('hex');
+      const qrURL = `${protocol}://${host}/app/qrcode/static/${hashID}`;
 
-      let qrid = uuidv4();
-      let data = {
+      const qrid = uuidv4();
+      const data = {
         qrcode_logid: qrid,
         qrcode_company_name: req.body.qrcode_company_name,
         qrcode_company_founded: req.body.qrcode_company_founded,
@@ -598,7 +421,6 @@ router.post(
         qrcode_url: qrURL,
         qrcode_image_url: qrURL,
         qrcode_description: req.body.qrcode_description,
-        qrcode_company_logo_url: filenames.fileUrl,
         qrcode_product_name: req.body.qrcode_product_name,
         qrcode_product_description: req.body.qrcode_product_description,
         qrcode_hashid: hashID,
@@ -606,83 +428,42 @@ router.post(
         user_email: req.user.email,
         qrcode_logdatetime: moment(new Date()).format('YYYY-MM-DD HH:mm:ss'),
       };
-      try {
-        models.FoodprintQRCode.create(data)
-          .then(_ => {
-            req.flash(
-              'success',
-              'New QR Code Configuration added successfully! QR Code company name = ' +
-                req.body.qrcode_company_name
-            );
-            res.redirect('/app/qrcode');
-          })
-          .catch(err => {
-            //throw err;
-            req.flash('error', err);
-            // redirect to Produce page
-            res.redirect('/app/qrcode');
-          });
-      } catch (e) {
-        //this will eventually be handled by your error handling middleware
-        next(e);
-        //res.json({success: false, errors: e});
-        res.render('dashboard_qrcode_static', {
-          page_title: 'FoodPrint - QR Code Configuration Dashboard',
-          data: '',
-          success: false,
-          user: req.user,
-          errors: e.array(),
-          page_name: 'dashboard_qrcode_static',
-        });
-      }
+
+      // attach companyLogoUrl into the detected field
+      if (companyLogoUrl) data[imageField] = companyLogoUrl;
+
+      await models.FoodprintQRCode.create(data);
+      req.flash('success', 'New QR Code Configuration added successfully! QR Code company name = ' + req.body.qrcode_company_name);
+      return res.redirect('/app/qrcode');
+    } catch (err) {
+      console.error('qrcode save error', err);
+      req.flash('error', err.message || err);
+      return res.redirect('/app/qrcode');
     }
   }
 );
 
-//Update QRCODE
-
+// Update QR Code
 router.post(
   '/qrcode/update',
   [
-    check('qrcode_company_name', 'Your company name is not valid').not().isEmpty().trim().escape(),
-    check('qrcode_company_founded', 'Your your founded year is not valid')
-      .not()
-      .isEmpty()
-      .trim()
-      .escape(),
-    check('qrcode_contact_email', 'Your contact email is not valid')
-      .not()
-      .isEmpty()
-      .trim()
-      .escape(),
-    check('qrcode_website', 'Your website is not valid').not().isEmpty().trim().escape(),
-    check('qrcode_description', 'Your QR Code description is not valid')
-      .not()
-      .isEmpty()
-      .trim()
-      .escape(),
-    check('qrcode_product_name', 'Your Product Name is not valid').not().isEmpty().trim().escape(),
-    check('qrcode_product_description', 'Your Product description is not valid')
-      .not()
-      .isEmpty()
-      .trim()
-      .escape(),
+    check('qrcode_company_name', 'Your company name is not valid').notEmpty().trim().escape(),
+    check('qrcode_company_founded', 'Your founded year is not valid').notEmpty().trim().escape(),
+    check('qrcode_contact_email', 'Your contact email is not valid').notEmpty().trim().escape(),
+    check('qrcode_website', 'Your website is not valid').notEmpty().trim().escape(),
+    check('qrcode_description', 'Your QR Code description is not valid').notEmpty().trim().escape(),
+    check('qrcode_product_name', 'Your Product Name is not valid').notEmpty().trim().escape(),
+    check('qrcode_product_description', 'Your Product description is not valid').notEmpty().trim().escape(),
   ],
-  function (req, res) {
-    const result = validationResult(req);
-    var errors = result.errors;
-    for (var key in errors) {
-      console.log('Validation error - ' + errors[key].msg);
-    }
-    if (!result.isEmpty()) {
-      req.flash('error', errors);
-      res.render('dashboard_qrcode_static', {
-        page_title: 'FoodPrint - QR Code Configuration Dashboard',
-        data: '',
-        page_name: 'dashboard_qrcode_static',
-      }); //should add error array here
-    } else {
-      let data = {
+  async (req, res) => {
+    try {
+      const result = validationResult(req);
+      if (!result.isEmpty()) {
+        req.flash('error', result.array());
+        return res.render('dashboard_qrcode_static', { page_title: 'FoodPrint - QR Code Configuration Dashboard', data: '', page_name: 'dashboard_qrcode_static' });
+      }
+
+      const data = {
         qrcode_logid: req.body.qrcode_logid,
         qrcode_company_name: req.body.qrcode_company_name,
         qrcode_company_founded: req.body.qrcode_company_founded,
@@ -697,656 +478,290 @@ router.post(
         user_email: req.user.email,
         qrcode_logdatetime: moment(new Date()).format('YYYY-MM-DD HH:mm:ss'),
       };
-      try {
-        models.FoodprintQRCode.update(data, {
-          where: {
-            qrcode_logid: req.body.qrcode_logid,
-          },
-        })
-          .then(_ => {
-            req.flash(
-              'success',
-              'Updated QR Code Configuration added successfully! QR Code company name = ' +
-                req.body.qrcode_company_name
-            );
-            res.redirect('/app/qrcode');
-          })
-          .catch(err => {
-            //throw err;
-            req.flash('error', err);
-            // redirect to Produce page
-            res.redirect('/app/qrcode');
-          });
-      } catch (e) {
-        //this will eventually be handled by your error handling middleware
-        next(e);
-        //res.json({success: false, errors: e});
-        res.render('dashboard_qrcode_static', {
-          page_title: 'FoodPrint - QR Code Configuration Dashboard',
-          data: '',
-          success: false,
-          errors: e.array(),
-          page_name: 'dashboard_qrcode_static',
-        });
-      }
+
+      await models.FoodprintQRCode.update(data, { where: { qrcode_logid: req.body.qrcode_logid } });
+      req.flash('success', 'Updated QR Code Configuration successfully! QR Code company name = ' + req.body.qrcode_company_name);
+      return res.redirect('/app/qrcode');
+    } catch (err) {
+      console.error('qrcode update error', err);
+      req.flash('error', err.message || err);
+      return res.redirect('/app/qrcode');
     }
   }
 );
 
-//Delete qrcode
-router.post('/qrcode/delete', [], function (req, res) {
-  console.log('QRCODE ID - ' + req.body.qrcode_logid2);
-  if (req.user.role === ROLES.Admin || req.user.role === ROLES.Superuser) {
-    models.FoodprintQRCode.destroy({
-      where: {
-        qrcode_logid: req.body.qrcode_logid2,
-      },
-    })
-      .then(_ =>
-        models.FoodprintQRCodeProductAttributes.destroy({
-          where: {
-            qrcode_logid: req.body.qrcode_logid2,
-          },
-        })
-      )
-      .then(_ => {
-        req.flash(
-          'success',
-          'QR Code deleted successfully! QRCODE ID = ' +
-            req.body.qrcode_logid2 +
-            ' and name = ' +
-            req.body.qrcode_company_name2 +
-            ' as well as all related Attributes'
-        );
-        res.redirect('/app/qrcode');
-      })
-      .catch(err => {
-        //throw err;
-        req.flash('error', err.message);
-        // redirect to qrcode logbook page
-        res.redirect('/app/qrcode');
-      });
+// Delete qrcode
+router.post('/qrcode/delete', async (req, res) => {
+  try {
+    if (![ROLES.Admin, ROLES.Superuser].includes(req.user.role)) {
+      req.flash('error', 'Not authorized');
+      return res.redirect('/app/qrcode');
+    }
+
+    await models.FoodprintQRCode.destroy({ where: { qrcode_logid: req.body.qrcode_logid2 } });
+    await models.FoodprintQRCodeProductAttributes.destroy({ where: { qrcode_logid: req.body.qrcode_logid2 } });
+    req.flash('success', `QR Code deleted successfully! QRCODE ID = ${req.body.qrcode_logid2}`);
+    return res.redirect('/app/qrcode');
+  } catch (err) {
+    console.error('qrcode delete error', err);
+    req.flash('error', err.message || err);
+    return res.redirect('/app/qrcode');
   }
 });
 
-//Render qrcode attribute EJS
-router.get(
-  '/qrcode/attribute/:qrid',
-  require('connect-ensure-login').ensureLoggedIn({ redirectTo: '/app/auth/login' }),
-  function (req, res, next) {
-    if (req.user.role === ROLES.Admin || req.user.role === ROLES.Superuser) {
-      models.FoodprintQRCodeProductAttributes.findAll({
-        where: {
-          qrcode_logid: req.params.qrid,
-        },
-        order: [['pk', 'DESC']],
-      })
-        .then(rows =>
-          models.FoodprintQRCode.findAll({
-            where: {
-              qrcode_logid: req.params.qrid,
-            },
-            order: [['pk', 'DESC']],
-          }).then(qrcoderows => {
-            res.render('dashboard_qrcode_attributes', {
-              page_title: 'FoodPrint - QR Code Dashboard',
-              data: rows,
-              qrdata: req.params.qrid,
-              user: req.user,
-              qrcodedata: qrcoderows,
-              filter_data: '',
-              page_name: 'dashboard_qrcode_attributes',
-            });
-          })
-        )
-        .catch(err => {
-          console.log('All dashboard_qrcode_attributes err:' + err);
-          req.flash('error', err);
-          res.render('dashboard_qrcode_attributes', {
-            page_title: 'FoodPrint - QR Code Dashboard',
-            data: '',
-            qrdata: '',
-            qrcodedata: '',
-            filter_data: '',
-            user: req.user,
-            page_name: 'dashboard_qrcode_attributes',
-          });
-        });
-    } else {
-      res.render('error', {
-        message: 'You are not authorised to view this resource.',
-        title: 'Error',
-        user: req.user,
-        filter_data: '',
-        qrcodedata: '',
-        page_name: 'error',
-      });
+// QR attributes page
+router.get('/qrcode/attribute/:qrid', require('connect-ensure-login').ensureLoggedIn({ redirectTo: '/app/auth/login' }), async (req, res) => {
+  try {
+    if (![ROLES.Admin, ROLES.Superuser].includes(req.user.role)) {
+      return res.render('error', { message: 'You are not authorised to view this resource.', title: 'Error', user: req.user, page_name: 'error' });
     }
-  }
-);
 
-//ADD Attribute to QRCODE
-router.post(
-  '/qrcode/attribute/save',
-  [
-    check('product_attribute', 'Your company name is not valid').not().isEmpty().trim().escape(),
-    check('product_attribute_description', 'Your your founded year is not valid')
-      .not()
-      .isEmpty()
-      .trim()
-      .escape(),
-  ],
-  function (req, res) {
-    const result = validationResult(req);
-    var errors = result.errors;
-    for (var key in errors) {
-      console.log('Validation error - ' + errors[key].msg);
-    }
-    if (!result.isEmpty()) {
-      req.flash('error', errors);
-      res.render('dashboard_qrcode_attributes', {
-        page_title: 'FoodPrint - QR Code Configuration Dashboard',
-        data: '',
-        page_name: 'dashboard_qrcode_attributes',
-      }); //should add error array here
-    } else {
-      let data = {
-        qrcode_logid: req.body.qrcode_logid,
-        attribute_id: uuidv4(),
-        product_attribute: req.body.product_attribute,
-        product_attribute_description: req.body.product_attribute_description,
-        qrcode_hashid: req.body.qrcode_hashid,
-      };
-      try {
-        models.FoodprintQRCodeProductAttributes.create(data)
-          .then(_ => {
-            req.flash(
-              'success',
-              'New QR Code Attribute added successfully! Attribute = ' + req.body.product_attribute
-            );
-            res.redirect('/app/qrcode/attribute/' + req.body.qrcode_logid);
-          })
-          .catch(err => {
-            //throw err;
-            req.flash('error', err);
-            // redirect to Produce page
-            res.redirect('/app/qrcode/attribute/' + req.body.qrcode_logid);
-          });
-      } catch (e) {
-        //this will eventually be handled by your error handling middleware
-        next(e);
-        //res.json({success: false, errors: e});
-        res.render('dashboard_qrcode_attributes', {
-          page_title: 'FoodPrint - QR Code Attribute Dashboard',
-          data: '',
-          success: false,
-          errors: e.array(),
-          page_name: 'dashboard_qrcode_attributes',
-        });
-      }
-    }
-  }
-);
+    const rows = await models.FoodprintQRCodeProductAttributes.findAll({ where: { qrcode_logid: req.params.qrid }, order: [['pk', 'DESC']] });
+    const qrcoderows = await models.FoodprintQRCode.findAll({ where: { qrcode_logid: req.params.qrid }, order: [['pk', 'DESC']] });
 
-//UPDATE Attribute for QRCODE
-router.post(
-  '/qrcode/attribute/update/',
-  [
-    check('product_attribute', 'Your company name is not valid').not().isEmpty().trim().escape(),
-    check('product_attribute_description', 'Your your founded year is not valid')
-      .not()
-      .isEmpty()
-      .trim()
-      .escape(),
-  ],
-  function (req, res) {
-    const result = validationResult(req);
-    var errors = result.errors;
-    for (var key in errors) {
-      console.log('Validation error - ' + errors[key].msg);
-    }
-    if (!result.isEmpty()) {
-      req.flash('error', errors);
-      res.render('dashboard_qrcode_attributes', {
-        page_title: 'FoodPrint - QR Code Configuration Dashboard',
-        data: '',
-        page_name: 'dashboard_qrcode_attributes',
-      }); //should add error array here
-    } else {
-      let data = {
-        qrcode_logid: req.body.qrcode_logid,
-        attribute_id: req.body.attribute_id,
-        product_attribute: req.body.product_attribute,
-        product_attribute_description: req.body.product_attribute_description,
-      };
-      try {
-        models.FoodprintQRCodeProductAttributes.update(data, {
-          where: {
-            attribute_id: req.body.attribute_id,
-          },
-        })
-          .then(_ => {
-            req.flash(
-              'success',
-              'Updated QR Code Attribute successfully! Attribute = ' + req.body.product_attribute
-            );
-            res.redirect('/app/qrcode/attribute/' + req.body.qrcode_logid);
-          })
-          .catch(err => {
-            //throw err;
-            req.flash('error', err);
-            // redirect to Produce page
-            res.redirect('/app/qrcode/attribute/' + req.body.qrcode_logid);
-          });
-      } catch (e) {
-        //this will eventually be handled by your error handling middleware
-        next(e);
-        //res.json({success: false, errors: e});
-        res.render('dashboard_qrcode_attributes', {
-          page_title: 'FoodPrint - QR Code Attribute Dashboard',
-          data: '',
-          success: false,
-          errors: e.array(),
-          page_name: 'dashboard_qrcode_attributes',
-        });
-      }
-    }
-  }
-);
-
-//DELETE Attribute of QRCODE
-router.post('/qrcode/attribute/delete/', [], function (req, res) {
-  console.log('Attribute ID - ' + req.body.attribute_id);
-  if (req.user.role === ROLES.Admin || req.user.role === ROLES.Superuser) {
-    models.FoodprintQRCodeProductAttributes.destroy({
-      where: {
-        attribute_id: req.body.attribute_id2,
-      },
-    })
-      .then(_ => {
-        req.flash('success', 'QR Code deleted successfully! Attribute ID = ' + req.body.attrid);
-        res.redirect('/app/qrcode/attribute/' + req.body.qrcode_logid2);
-      })
-      .catch(err => {
-        //throw err;
-        req.flash('error', err.message);
-        // redirect to qrcode logbook page
-        res.redirect('/app/qrcode/attribute/' + req.body.qrcode_logid2);
-      });
+    return res.render('dashboard_qrcode_attributes', {
+      page_title: 'FoodPrint - QR Code Dashboard',
+      data: rows,
+      qrdata: req.params.qrid,
+      user: req.user,
+      qrcodedata: qrcoderows,
+      filter_data: '',
+      page_name: 'dashboard_qrcode_attributes',
+    });
+  } catch (err) {
+    console.error('qrcode attribute error', err);
+    req.flash('error', err.message || err);
+    return res.render('dashboard_qrcode_attributes', { page_title: 'FoodPrint - QR Code Dashboard', data: '', qrdata: '', qrcodedata: '', filter_data: '', user: req.user, page_name: 'dashboard_qrcode_attributes' });
   }
 });
 
-//Render qrcode attribute timeline EJS
-router.get(
-  '/qrcode/static/:hashID',
-  require('connect-ensure-login').ensureLoggedIn({ redirectTo: '/app/auth/login' }),
-  function (req, res, next) {
-    if (req.user.role === ROLES.Admin || req.user.role === ROLES.Superuser) {
-      models.FoodprintQRCodeProductAttributes.findAll({
-        where: {
-          qrcode_hashid: req.params.hashID,
-        },
-        order: [['pk', 'DESC']],
-      })
-        .then(rows =>
-          models.FoodprintQRCode.findAll({
-            where: {
-              qrcode_hashid: req.params.hashID,
-            },
-            order: [['pk', 'DESC']],
-          }).then(qrcoderows => {
-            var marketID = 'NA';
-            var logid = uuidv4();
-            var qrid = req.params.hashID; //Param similar to scan route
-            var qrurl = req.protocol + '://' + req.get('host') + req.originalUrl;
-            var request_host = req.get('host');
-            var request_origin = req.headers.referer;
-            //req.headers.referer - The Referer request header contains the address of the previous web page
-            //from which a link to the currently requested page was followed.
-            //The Referer header allows servers to identify where people are visiting them from and may use that data for analytics, logging, or optimized caching, for example.
-            var request_useragent = req.headers['user-agent'];
-            var logdatetime = new Date();
-            var qrtype = 'Static';
-            var user_email = qrcoderows[0].user_email;
-            var qrlogid = qrcoderows[0].qrcode_logid;
-
-            //TODO location
-            var location = 'NA';
-
-            try {
-              let data = {
-                logid: logid,
-                qrid: qrid,
-                qrurl: qrurl,
-                marketid: marketID,
-                request_host: request_host,
-                request_origin: request_origin,
-                request_useragent: request_useragent,
-                logdatetime: logdatetime,
-                qrtype: qrtype,
-                qrlogid: qrlogid,
-                user_email: user_email,
-                location: location,
-              };
-              //add to QRCount
-              models.FoodprintQrcount.create(data)
-                .then(() => {
-                  console.log('Product Attribute Scan Successful');
-                })
-                .catch(err => {
-                  console.error('Product Attribute scan error');
-                });
-            } catch (e) {
-              console.error('Market checkin tracking error occured');
-              res.render('error', {
-                message: 'Cannot access resources for page.',
-                title: 'Error',
-                user: req.user,
-                filter_data: '',
-                qrcodedata: '',
-                page_name: 'error',
-              });
-            }
-
-            res.render('qrcode_product', {
-              page_title: 'FoodPrint - QR Code Product',
-              product_data: rows,
-              qrdata: req.params.qrid,
-              user: req.user,
-              qrcode_data: qrcoderows,
-              filter_data: '',
-              page_name: 'qrcode_product',
-            });
-          })
-        )
-        .catch(err => {
-          console.log('All qrcode_product err:' + err);
-          req.flash('error', err);
-          res.render('qrcode_product', {
-            page_title: 'FoodPrint - QR Code Product',
-            product_data: '',
-            qrdata: '',
-            qrcode_data: '',
-            filter_data: '',
-            user: req.user,
-            page_name: 'qrcode_product',
-          });
-        });
-    } else {
-      res.render('error', {
-        message: 'You are not authorised to view this resource.',
-        title: 'Error',
-        user: req.user,
-        filter_data: '',
-        qrcodedata: '',
-        page_name: 'error',
-      });
+// Add attribute
+router.post('/qrcode/attribute/save', [
+  check('product_attribute', 'Your attribute is not valid').notEmpty().trim().escape(),
+  check('product_attribute_description', 'Description is not valid').notEmpty().trim().escape(),
+], async (req, res) => {
+  try {
+    const result = validationResult(req);
+    if (!result.isEmpty()) {
+      req.flash('error', result.array());
+      return res.render('dashboard_qrcode_attributes', { page_title: 'FoodPrint - QR Code Configuration Dashboard', data: '', page_name: 'dashboard_qrcode_attributes' });
     }
-  }
-);
 
-//Render qrcode analytics EJS
-router.get(
-  '/qrcode/analytics',
-  require('connect-ensure-login').ensureLoggedIn({ redirectTo: '/app/auth/login' }),
-  function (req, res, next) {
-    if (req.user.role === ROLES.Admin || req.user.role === ROLES.Superuser) {
-      models.FoodprintQrcount.findAll({
-        order: [['pk', 'DESC']],
-      })
-        .then(rows => {
-          res.render('dashboard_qrcode_scans', {
-            page_title: 'FoodPrint - QR Code Analytics Dashboard',
-            data: rows,
-            user: req.user,
-            filter_data: '',
-            page_name: 'dashboard_qrcode_scans',
-          });
-        })
-        .catch(err => {
-          console.log('All dashboard_qrcode_scans err:' + err);
-          req.flash('error', err);
-          res.render('dashboard_qrcode_scans', {
-            page_title: 'FoodPrint - QR Code Analytics Dashboard',
-            data: '',
-            filter_data: '',
-            user: req.user,
-            page_name: 'dashboard_qrcode_scans',
-          });
-        });
-    } else if (req.user.role !== ROLES.Admin) {
-      models.FoodprintQrcount.findAll({
-        where: {
-          user_email: req.user.email,
-        },
-        order: [['pk', 'DESC']],
-      })
-        .then(rows => {
-          res.render('dashboard_qrcode_scans', {
-            page_title: 'FoodPrint - QR Code Analytics Dashboard',
-            data: rows,
-            user: req.user,
-            filter_data: '',
-            page_name: 'dashboard_qrcode_scans',
-          });
-        })
-        .catch(err => {
-          console.log('All dashboard_qrcode_scans err:' + err);
-          req.flash('error', err);
-          res.render('dashboard_qrcode_scans', {
-            page_title: 'FoodPrint - QR Code Analytics Dashboard',
-            data: '',
-            filter_data: '',
-            user: req.user,
-            page_name: 'dashboard_qrcode_scans',
-          });
-        });
-    } else {
-      res.render('error', {
-        message: 'You are not authorised to view this resource.',
-        title: 'Error',
-        user: req.user,
-        filter_data: '',
-        page_name: 'error',
-      });
+    const data = {
+      qrcode_logid: req.body.qrcode_logid,
+      attribute_id: uuidv4(),
+      product_attribute: req.body.product_attribute,
+      product_attribute_description: req.body.product_attribute_description,
+      qrcode_hashid: req.body.qrcode_hashid,
+    };
+
+    await models.FoodprintQRCodeProductAttributes.create(data);
+    req.flash('success', 'New QR Code Attribute added successfully! Attribute = ' + req.body.product_attribute);
+    return res.redirect('/app/qrcode/attribute/' + req.body.qrcode_logid);
+  } catch (err) {
+    console.error('attribute save error', err);
+    req.flash('error', err.message || err);
+    return res.redirect('/app/qrcode/attribute/' + req.body.qrcode_logid);
+  }
+});
+
+// Update attribute
+router.post('/qrcode/attribute/update', [
+  check('product_attribute', 'Your attribute is not valid').notEmpty().trim().escape(),
+  check('product_attribute_description', 'Description is not valid').notEmpty().trim().escape(),
+], async (req, res) => {
+  try {
+    const result = validationResult(req);
+    if (!result.isEmpty()) {
+      req.flash('error', result.array());
+      return res.render('dashboard_qrcode_attributes', { page_title: 'FoodPrint - QR Code Configuration Dashboard', data: '', page_name: 'dashboard_qrcode_attributes' });
     }
-  }
-);
 
-//Render filtered qrcode analytics EJS
-router.get(
-  '/qrcode/analytics/filter/:qrtype',
-  require('connect-ensure-login').ensureLoggedIn({ redirectTo: '/app/auth/login' }),
-  function (req, res, next) {
-    if (req.user.role === ROLES.Admin || req.user.role === ROLES.Superuser) {
-      models.FoodprintQrcount.findAll({
-        where: {
-          qrtype: req.params.qrtype,
-        },
-        order: [['pk', 'DESC']],
-      })
-        .then(rows => {
-          res.render('dashboard_qrcode_scans', {
-            page_title: 'FoodPrint - QR Code Analytics Dashboard',
-            data: rows,
-            user: req.user,
-            filter_data: req.params.qrtype,
-            page_name: 'dashboard_qrcode_scans',
-          });
-        })
-        .catch(err => {
-          console.log('All dashboard_qrcode_scans err:' + err);
-          req.flash('error', err);
-          res.render('dashboard_qrcode_scans', {
-            page_title: 'FoodPrint - QR Code Analytics Dashboard',
-            data: '',
-            filter_data: '',
-            user: req.user,
-            page_name: 'dashboard_qrcode_scans',
-          });
-        });
-    } else if (req.user.role !== ROLES.Admin) {
-      models.FoodprintQrcount.findAll({
-        where: {
-          user_email: req.user.email,
-          qrtype: req.params.qrtype,
-        },
-        order: [['pk', 'DESC']],
-      })
-        .then(rows => {
-          res.render('dashboard_qrcode_scans', {
-            page_title: 'FoodPrint - QR Code Analytics Dashboard',
-            data: rows,
-            user: req.user,
-            filter_data: req.params.qrtype,
-            page_name: 'dashboard_qrcode_scans',
-          });
-        })
-        .catch(err => {
-          console.log('All dashboard_qrcode_scans err:' + err);
-          req.flash('error', err);
-          res.render('dashboard_qrcode_scans', {
-            page_title: 'FoodPrint - QR Code Analytics Dashboard',
-            data: '',
-            filter_data: '',
-            user: req.user,
-            page_name: 'dashboard_qrcode_scans',
-          });
-        });
-    } else {
-      res.render('error', {
-        message: 'You are not authorised to view this resource.',
-        title: 'Error',
-        user: req.user,
-        filter_data: '',
-        page_name: 'error',
-      });
+    const data = {
+      qrcode_logid: req.body.qrcode_logid,
+      attribute_id: req.body.attribute_id,
+      product_attribute: req.body.product_attribute,
+      product_attribute_description: req.body.product_attribute_description,
+    };
+
+    await models.FoodprintQRCodeProductAttributes.update(data, { where: { attribute_id: req.body.attribute_id } });
+    req.flash('success', 'Updated QR Code Attribute successfully! Attribute = ' + req.body.product_attribute);
+    return res.redirect('/app/qrcode/attribute/' + req.body.qrcode_logid);
+  } catch (err) {
+    console.error('attribute update error', err);
+    req.flash('error', err.message || err);
+    return res.redirect('/app/qrcode/attribute/' + req.body.qrcode_logid);
+  }
+});
+
+// Delete attribute
+router.post('/qrcode/attribute/delete', async (req, res) => {
+  try {
+    if (![ROLES.Admin, ROLES.Superuser].includes(req.user.role)) {
+      req.flash('error', 'Not authorized');
+      return res.redirect('/app/qrcode/attribute/' + req.body.qrcode_logid2);
     }
+    await models.FoodprintQRCodeProductAttributes.destroy({ where: { attribute_id: req.body.attribute_id2 } });
+    req.flash('success', 'QR Code attribute deleted successfully!');
+    return res.redirect('/app/qrcode/attribute/' + req.body.qrcode_logid2);
+  } catch (err) {
+    console.error('attribute delete error', err);
+    req.flash('error', err.message || err);
+    return res.redirect('/app/qrcode/attribute/' + req.body.qrcode_logid2);
   }
-);
+});
 
-//Render qrcode EJS
-router.get(
-  '/qrcode/supplierproduce',
-  require('connect-ensure-login').ensureLoggedIn({ redirectTo: '/app/auth/login' }),
-  function (req, res, next) {
-    if (req.user.role === ROLES.Admin || req.user.role === ROLES.Superuser) {
-      models.FoodprintStorage.findAll({
-        order: [['pk', 'DESC']],
-      })
-        .then(async rows => {
-          //create array of URL data
-          const qrcodes = [];
-          const supplier_shortcode_list_check1 = [];
-          for (var i = 0; i < rows.length; i++) {
-            //check if the url exists and not duplicate else dont create
-            if (
-              rows[i].qrcode_url &&
-              !supplier_shortcode_list_check1.includes(rows[i].supplierproduce) &&
-              rows[i].market_Shortcode
-            ) {
-              supplier_shortcode_list_check1.push(rows[i].supplierproduce);
-              var qrcode_image = await QRCode.toDataURL(rows[i].qrcode_url);
-              qrcodes.push(qrcode_image);
-            } else {
-              //Create QR Code Link to generate QR code
-              //check environment product was saved in for URL
-              let host = req.get('host');
-              let protocol = 'https';
-              // if running in dev then protocol can be http
-              if (process.env.NODE_ENV === CUSTOM_ENUMS.DEVELOPMENT) {
-                protocol = req.protocol;
-              }
-              let final_qrcode_url =
-                protocol + '://' + host + '/app/scan/' + rows[i].supplierproduce;
+// Static product page
+router.get('/qrcode/static/:hashID', require('connect-ensure-login').ensureLoggedIn({ redirectTo: '/app/auth/login' }), async (req, res) => {
+  try {
+    if (![ROLES.Admin, ROLES.Superuser].includes(req.user.role)) {
+      return res.render('error', { message: 'You are not authorised to view this resource.', title: 'Error', user: req.user, page_name: 'error' });
+    }
 
-              var qrcode_image = await QRCode.toDataURL(final_qrcode_url);
-              qrcodes.push(qrcode_image);
-              models.FoodprintStorage.update(
-                { qrcode_url: final_qrcode_url },
-                {
-                  where: { storage_logid: rows[i].storage_logid },
-                }
-              );
+    const rows = await models.FoodprintQRCodeProductAttributes.findAll({ where: { qrcode_hashid: req.params.hashID }, order: [['pk', 'DESC']] });
+    const qrcoderows = await models.FoodprintQRCode.findAll({ where: { qrcode_hashid: req.params.hashID }, order: [['pk', 'DESC']] });
+
+    const qrcoderow = (qrcoderows && qrcoderows[0]) || {};
+    const data = {
+      logid: uuidv4(),
+      qrid: req.params.hashID,
+      qrurl: req.protocol + '://' + req.get('host') + req.originalUrl,
+      marketid: 'NA',
+      request_host: req.get('host'),
+      request_origin: req.headers.referer,
+      request_useragent: req.headers['user-agent'],
+      logdatetime: new Date(),
+      qrtype: 'Static',
+      qrlogid: qrcoderow.qrcode_logid || 'NA',
+      user_email: qrcoderow.user_email || 'NA',
+      location: 'NA',
+    };
+    models.FoodprintQrcount.create(data).catch(err => console.error('Product Attribute scan error', err));
+
+    return res.render('qrcode_product', {
+      page_title: 'FoodPrint - QR Code Product',
+      product_data: rows,
+      qrdata: req.params.hashID,
+      user: req.user,
+      qrcode_data: qrcoderows,
+      filter_data: '',
+      page_name: 'qrcode_product',
+    });
+  } catch (err) {
+    console.error('qrcode static error', err);
+    req.flash('error', err.message || err);
+    return res.render('qrcode_product', { page_title: 'FoodPrint - QR Code Product', product_data: '', qrdata: '', qrcode_data: '', filter_data: '', user: req.user, page_name: 'qrcode_product' });
+  }
+});
+
+// Analytics routes
+router.get('/qrcode/analytics', require('connect-ensure-login').ensureLoggedIn({ redirectTo: '/app/auth/login' }), async (req, res) => {
+  try {
+    if ([ROLES.Admin, ROLES.Superuser].includes(req.user.role)) {
+      const rows = await models.FoodprintQrcount.findAll({ order: [['pk', 'DESC']] });
+      return res.render('dashboard_qrcode_scans', { page_title: 'FoodPrint - QR Code Analytics Dashboard', data: rows, user: req.user, filter_data: '', page_name: 'dashboard_qrcode_scans' });
+    } else {
+      const rows = await models.FoodprintQrcount.findAll({ where: { user_email: req.user.email }, order: [['pk', 'DESC']] });
+      return res.render('dashboard_qrcode_scans', { page_title: 'FoodPrint - QR Code Analytics Dashboard', data: rows, user: req.user, filter_data: '', page_name: 'dashboard_qrcode_scans' });
+    }
+  } catch (err) {
+    console.error('analytics error', err);
+    req.flash('error', err.message || err);
+    return res.render('dashboard_qrcode_scans', { page_title: 'FoodPrint - QR Code Analytics Dashboard', data: '', user: req.user, filter_data: '', page_name: 'dashboard_qrcode_scans' });
+  }
+});
+
+router.get('/qrcode/analytics/filter/:qrtype', require('connect-ensure-login').ensureLoggedIn({ redirectTo: '/app/auth/login' }), async (req, res) => {
+  try {
+    const qrtype = req.params.qrtype;
+    if ([ROLES.Admin, ROLES.Superuser].includes(req.user.role)) {
+      const rows = await models.FoodprintQrcount.findAll({ where: { qrtype }, order: [['pk', 'DESC']] });
+      return res.render('dashboard_qrcode_scans', { page_title: 'FoodPrint - QR Code Analytics Dashboard', data: rows, user: req.user, filter_data: qrtype, page_name: 'dashboard_qrcode_scans' });
+    } else {
+      const rows = await models.FoodprintQrcount.findAll({ where: { user_email: req.user.email, qrtype }, order: [['pk', 'DESC']] });
+      return res.render('dashboard_qrcode_scans', { page_title: 'FoodPrint - QR Code Analytics Dashboard', data: rows, user: req.user, filter_data: qrtype, page_name: 'dashboard_qrcode_scans' });
+    }
+  } catch (err) {
+    console.error('analytics filter error', err);
+    req.flash('error', err.message || err);
+    return res.render('dashboard_qrcode_scans', { page_title: 'FoodPrint - QR Code Analytics Dashboard', data: '', user: req.user, filter_data: '', page_name: 'dashboard_qrcode_scans' });
+  }
+});
+
+// Supplierproduce dashboard
+router.get('/qrcode/supplierproduce', require('connect-ensure-login').ensureLoggedIn({ redirectTo: '/app/auth/login' }), async (req, res) => {
+  try {
+    if (![ROLES.Admin, ROLES.Superuser].includes(req.user.role)) {
+      return res.render('error', { message: 'You are not authorised to view this resource.', title: 'Error', user: req.user, page_name: 'error' });
+    }
+
+    const rows = await models.FoodprintStorage.findAll({ order: [['pk', 'DESC']] });
+    const qrcodes = [];
+    const supplier_shortcode_list_check1 = [];
+
+    for (const r of rows) {
+      if (r.qrcode_url && !supplier_shortcode_list_check1.includes(r.supplierproduce) && r.market_Shortcode) {
+        supplier_shortcode_list_check1.push(r.supplierproduce);
+        try {
+          qrcodes.push(await QRCode.toDataURL(r.qrcode_url));
+        } catch (e) {
+          qrcodes.push(null);
+        }
+      } else {
+        const host = req.get('host');
+        let protocol = 'https';
+        if (process.env.NODE_ENV === CUSTOM_ENUMS.DEVELOPMENT) protocol = req.protocol;
+        const final_qrcode_url = `${protocol}://${host}/app/scan/${r.supplierproduce}`;
+        try {
+          qrcodes.push(await QRCode.toDataURL(final_qrcode_url));
+        } catch (e) {
+          qrcodes.push(null);
+        }
+        // update storage record (fire-and-forget)
+        models.FoodprintStorage.update({ qrcode_url: final_qrcode_url }, { where: { storage_logid: r.storage_logid } }).catch(e => console.error('update storage qrcode_url error', e));
+      }
+    }
+
+    // harvest aggregation
+    const harvest_rows = await models.FoodprintHarvest.findAll({ order: [['pk', 'DESC']] });
+    const harvest_data = [];
+    const supplier_shortcode_list_check2 = [];
+
+    for (const r of rows) {
+      const keyToFind = r.harvest_logid;
+      for (const hr of harvest_rows) {
+        if (hr.harvest_logid == keyToFind) {
+          if (hr.harvest_supplierShortcode && hr.harvest_supplierName && r.qrcode_url) {
+            const qrcode_title = hr.harvest_supplierShortcode + ' ' + hr.harvest_produceName;
+            const harv_data = {
+              qrcode_title,
+              harvest_farm_name: hr.harvest_supplierName,
+              harvest_produce_name: hr.harvest_produceName,
+            };
+            if (!supplier_shortcode_list_check2.includes(harv_data.qrcode_title)) {
+              supplier_shortcode_list_check2.push(harv_data.qrcode_title);
+              harvest_data.push(harv_data);
             }
           }
-          console.log(supplier_shortcode_list_check1);
-          models.FoodprintHarvest.findAll({
-            order: [['pk', 'DESC']],
-          }).then(async harvest_rows => {
-            const harvest_data = [];
-            const supplier_shortcode_list_check2 = [];
-            //loop through harvest with storage.logid
-            for (var i = 0; i < rows.length; i++) {
-              var keyToFind = rows[i].harvest_logid;
-              for (var k in harvest_rows) {
-                //find key and add data to dict
-                if (harvest_rows[k].harvest_logid == keyToFind) {
-                  //checks to stop whatsapp entries that dont have enough data (farm name)
-                  if (
-                    harvest_rows[k].harvest_supplierShortcode &&
-                    harvest_rows[k].harvest_supplierName &&
-                    rows[i].qrcode_url
-                  ) {
-                    let qrcode_title =
-                      harvest_rows[k].harvest_supplierShortcode +
-                      ' ' +
-                      harvest_rows[k].harvest_produceName;
-                    let harvest_farm_name = harvest_rows[k].harvest_supplierName;
-                    let harvest_produce_name = harvest_rows[k].harvest_produceName;
-
-                    var harv_data = {
-                      qrcode_title: qrcode_title,
-                      harvest_farm_name: harvest_farm_name,
-                      harvest_produce_name: harvest_produce_name,
-                    };
-                    //console.log(harv_data.qrcode_title);
-                    //check if suppliershortcode list doesnt contains shortcode add it and push dict to array
-                    if (!supplier_shortcode_list_check2.includes(harv_data.qrcode_title)) {
-                      supplier_shortcode_list_check2.push(harv_data.qrcode_title);
-                      harvest_data.push(harv_data);
-                    }
-                  }
-                  break;
-                }
-              }
-            }
-            console.log(harvest_data);
-
-            res.render('dashboard_qrcode_supplier', {
-              page_title: 'FoodPrint - QR Code Dashboard',
-              data: rows,
-              user: req.user,
-              qrcodes: qrcodes,
-              harvest_data: harvest_data,
-              filter_data: '',
-              page_name: 'dashboard_qrcode_supplier',
-            });
-          });
-        })
-        .catch(err => {
-          console.log('All dashboard_qrcode_supplier err:' + err);
-          req.flash('error', err);
-          res.render('dashboard_qrcode_supplier', {
-            page_title: 'FoodPrint - QR Code Dashboard',
-            data: '',
-            filter_data: '',
-            harvest_data: '',
-            user: req.user,
-            page_name: 'dashboard_qrcode_supplier',
-          });
-        });
-    } else {
-      res.render('error', {
-        message: 'You are not authorised to view this resource.',
-        title: 'Error',
-        user: req.user,
-        filter_data: '',
-        harvest_data: '',
-        page_name: 'error',
-      });
+          break;
+        }
+      }
     }
+
+    return res.render('dashboard_qrcode_supplier', {
+      page_title: 'FoodPrint - QR Code Dashboard',
+      data: rows,
+      user: req.user,
+      qrcodes,
+      harvest_data,
+      filter_data: '',
+      page_name: 'dashboard_qrcode_supplier',
+    });
+  } catch (err) {
+    console.error('qrcode supplierproduce error', err);
+    req.flash('error', err.message || err);
+    return res.render('dashboard_qrcode_supplier', { page_title: 'FoodPrint - QR Code Dashboard', data: '', user: req.user, page_name: 'dashboard_qrcode_supplier' });
   }
-);
+});
 
 module.exports = router;
